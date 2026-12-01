@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 # ==========================================================
 
 TOKEN = os.environ["MONEY_TELEGRAM_TOKEN"]
+
 CHAT_IDS = [
     x.strip()
     for x in os.environ["MONEY_TELEGRAM_CHAT_IDS"].split(",")
@@ -44,7 +45,7 @@ HEADERS = {
 
 
 # ==========================================================
-# TRADUCAO AUTOMATICA PARA PORTUGUES BRASILEIRO
+# TRADUCAO PARA PORTUGUES BRASILEIRO
 # ==========================================================
 
 def translate_pt(text):
@@ -52,10 +53,8 @@ def translate_pt(text):
         return text
 
     try:
-        url = "https://translate.googleapis.com/translate_a/single"
-
         response = requests.get(
-            url,
+            "https://translate.googleapis.com/translate_a/single",
             params={
                 "client": "gtx",
                 "sl": "auto",
@@ -71,8 +70,7 @@ def translate_pt(text):
         data = response.json()
 
         translated = "".join(
-            part[0]
-            for part in data[0]
+            part[0] for part in data[0]
             if part and part[0]
         )
 
@@ -84,7 +82,7 @@ def translate_pt(text):
 
 
 # ==========================================================
-# HISTORICO E DUPLICIDADE
+# HISTORICO
 # ==========================================================
 
 def load_state():
@@ -166,6 +164,7 @@ def fetch_news(query, language="en-US",
         now = datetime.now(timezone.utc)
 
         for item in root.findall(".//item"):
+
             title = clean_text(item.findtext("title"))
             link = item.findtext("link")
             description = clean_text(
@@ -246,19 +245,15 @@ def news_block(section, article):
             "Monitoramento continua ativo."
         )
 
-    # Traducao automatica para portugues brasileiro.
-    title = translate_pt(article["title"])
-    description = translate_pt(article["description"])
-
-    title = title[:175]
-    description = description[:210]
+    title = translate_pt(article["title"])[:175]
+    description = translate_pt(
+        article["description"]
+    )[:210]
 
     source = article["source"][:65]
 
-    if not description:
-        description = "Noticia recente identificada."
-
     published = article["published"].astimezone(TZ)
+
     date_text = published.strftime("%d/%m/%Y %H:%M")
 
     return (
@@ -298,22 +293,17 @@ def monitor_wise():
 def get_bitcoin_price():
 
     try:
-        url = (
-            "https://api.coingecko.com/api/v3/simple/price"
-        )
-
-        params = {
-            "ids": "bitcoin",
-            "vs_currencies": "usd",
-            "include_24hr_change": "true"
-        }
-
         response = requests.get(
-            url,
-            params=params,
+            "https://api.coingecko.com/api/v3/simple/price",
+            params={
+                "ids": "bitcoin",
+                "vs_currencies": "usd",
+                "include_24hr_change": "true"
+            },
             headers=HEADERS,
             timeout=20
         )
+
         response.raise_for_status()
 
         data = response.json()["bitcoin"]
@@ -372,9 +362,7 @@ def monitor_bitcoin():
             "Nova consulta na proxima execucao."
         )
 
-    direction = (
-        "alta" if variation >= 0 else "queda"
-    )
+    direction = "alta" if variation >= 0 else "queda"
 
     return (
         "BITCOIN | USD/BTC\n"
@@ -386,7 +374,72 @@ def monitor_bitcoin():
 
 
 # ==========================================================
-# 3. BLUE CHIPS - VALUATION DCF
+# 3. BLUE CHIPS - BOLSAS E VALUATION
+# ==========================================================
+
+def get_quote(symbol):
+
+    try:
+        history = yf.Ticker(symbol).history(
+            period="5d",
+            interval="1d",
+            auto_adjust=False
+        )
+
+        closes = history["Close"].dropna()
+
+        if len(closes) < 2:
+            return None
+
+        previous = float(closes.iloc[-2])
+        current = float(closes.iloc[-1])
+
+        if previous <= 0:
+            return None
+
+        variation = (
+            (current / previous) - 1
+        ) * 100
+
+        return {
+            "symbol": symbol,
+            "price": current,
+            "variation": variation
+        }
+
+    except Exception as e:
+        print(f"Erro na cotacao {symbol}: {e}")
+        return None
+
+
+def get_index_summary():
+
+    indices = [
+        ("NASDAQ Composite", "^IXIC"),
+        ("Dow Jones", "^DJI")
+    ]
+
+    results = []
+
+    for name, symbol in indices:
+
+        quote = get_quote(symbol)
+
+        if quote:
+            results.append(
+                f"{name}: {quote['price']:,.2f} "
+                f"({quote['variation']:+.2f}%)"
+            )
+        else:
+            results.append(
+                f"{name}: cotacao indisponivel"
+            )
+
+    return results
+
+
+# ==========================================================
+# VALUATION DCF
 # ==========================================================
 
 def find_row_values(frame, keyword):
@@ -395,12 +448,20 @@ def find_row_values(frame, keyword):
         return None
 
     for index in frame.index:
+
         name = str(index).lower()
 
         if keyword.lower() in name:
+
             try:
-                values = frame.loc[index].dropna().iloc[:4]
+                values = (
+                    frame.loc[index]
+                    .dropna()
+                    .iloc[:4]
+                )
+
                 return [float(v) for v in values]
+
             except Exception:
                 return None
 
@@ -422,7 +483,9 @@ def get_fcf_ttm(ticker):
     except Exception:
         pass
 
-    direct = find_row_values(frame, "free cash flow")
+    direct = find_row_values(
+        frame, "free cash flow"
+    )
 
     if direct and len(direct) >= 4:
         return sum(direct[:4])
@@ -461,6 +524,7 @@ def calculate_dcf(fcf, shares, cash, debt):
     present_value = 0
 
     for year in range(1, 6):
+
         future_fcf = fcf * (
             (1 + GROWTH_RATE) ** year
         )
@@ -500,6 +564,7 @@ def evaluate_stock(symbol):
         price = info.get("currentPrice")
 
         if not price:
+
             history = stock.history(period="5d")
 
             if history.empty:
@@ -537,7 +602,10 @@ def evaluate_stock(symbol):
             return None
 
         price = float(price)
-        margin = (fair_value - price) / fair_value
+
+        margin = (
+            (fair_value - price) / fair_value
+        )
 
         return {
             "symbol": symbol,
@@ -552,7 +620,37 @@ def evaluate_stock(symbol):
         return None
 
 
+# ==========================================================
+# MAIOR MOVIMENTACAO ENTRE AS BLUE CHIPS
+# ==========================================================
+
+def get_biggest_stock_movement():
+
+    movements = []
+
+    for symbol in WATCHLIST:
+
+        quote = get_quote(symbol)
+
+        if quote:
+            movements.append(quote)
+
+    if not movements:
+        return None
+
+    return max(
+        movements,
+        key=lambda x: abs(x["variation"])
+    )
+
+
+# ==========================================================
+# RELATORIO BLUE CHIPS
+# ==========================================================
+
 def monitor_bluechips():
+
+    index_data = get_index_summary()
 
     candidates = []
 
@@ -569,6 +667,12 @@ def monitor_bluechips():
         ):
             candidates.append(result)
 
+    # Sempre mostra NASDAQ e Dow Jones.
+    lines = ["BLUE CHIPS | MERCADO AMERICANO"]
+
+    lines.extend(index_data)
+
+    # Prioridade para oportunidade de valuation.
     if candidates:
 
         best = max(
@@ -582,46 +686,62 @@ def monitor_bluechips():
             datetime.now(timezone.utc).isoformat()
         )
 
-        name = best["name"][:45]
-        price = best["price"]
-        fair = best["fair_value"]
-        margin = best["margin"] * 100
-
-        return (
-            "BLUE CHIPS | DCF simplificado\n"
-            f"{name} ({symbol})\n"
-            f"Preco: US$ {price:.2f} | "
-            f"Valor estimado: US$ {fair:.2f}\n"
-            f"Desconto estimado: {margin:.1f}%\n"
-            "Premissas: crescimento 3%, desconto 10%, "
-            "perpetuidade 2,5%.\n\n"
-            f"https://finance.yahoo.com/quote/{symbol}/"
+        lines.append(
+            f"OPORTUNIDADE: {best['name']} ({symbol})"
         )
 
-    query = (
-        '("blue chip stocks" OR "dividend stocks" '
-        'OR "S&P 500" OR "Coca-Cola" OR '
-        '"Procter & Gamble" OR "Walmart" OR '
-        '"Johnson & Johnson")'
+        lines.append(
+            f"Preco: US$ {best['price']:.2f} | "
+            f"Valor justo estimado: US$ "
+            f"{best['fair_value']:.2f}"
+        )
+
+        lines.append(
+            f"Desconto estimado: "
+            f"{best['margin'] * 100:.1f}%"
+        )
+
+    else:
+
+        # Sem oportunidade: mostra a acao com
+        # maior variacao absoluta entre as monitoradas.
+        movement = get_biggest_stock_movement()
+
+        if movement:
+
+            direction = (
+                "alta"
+                if movement["variation"] >= 0
+                else "queda"
+            )
+
+            lines.append(
+                f"Maior movimentacao: "
+                f"{movement['symbol']} - "
+                f"{direction} de "
+                f"{movement['variation']:+.2f}%"
+            )
+
+            lines.append(
+                f"Preco da acao: "
+                f"US$ {movement['price']:.2f}"
+            )
+
+        else:
+
+            lines.append(
+                "Cotacoes individuais temporariamente indisponiveis."
+            )
+
+        lines.append(
+            "Nenhuma oportunidade DCF com desconto de 20% ou mais."
+        )
+
+    lines.append(
+        "Fonte: Yahoo Finance | Ultimo pregao disponivel"
     )
 
-    article = get_new_news(
-        query,
-        language="en-US",
-        country="US",
-        edition="US:en"
-    )
-
-    if article:
-        return news_block("BLUE CHIPS", article)
-
-    return (
-        "BLUE CHIPS | Mercado\n"
-        "Nenhuma oportunidade com margem de seguranca "
-        "de 20% identificada na carteira monitorada.\n"
-        "Nenhuma noticia nova relevante nas ultimas 24 horas.\n"
-        "Valuations sujeitos a revisao dos dados financeiros."
-    )
+    return "\n".join(lines)
 
 
 # ==========================================================
