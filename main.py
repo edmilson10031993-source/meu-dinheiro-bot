@@ -27,14 +27,12 @@ TZ = ZoneInfo("America/Recife")
 STATE_FILE = Path("state.json")
 NEWS_HOURS = 24
 
-# Blue chips americanas, sem empresas de tecnologia.
 WATCHLIST = [
     "KO", "PEP", "PG", "JNJ", "WMT",
     "MCD", "HD", "LOW", "CAT", "XOM",
     "CVX", "UPS"
 ]
 
-# Premissas do DCF simplificado.
 DISCOUNT_RATE = 0.10
 GROWTH_RATE = 0.03
 TERMINAL_GROWTH = 0.025
@@ -46,7 +44,47 @@ HEADERS = {
 
 
 # ==========================================================
-# HISTORICO E CONTROLE DE DUPLICIDADE
+# TRADUCAO AUTOMATICA PARA PORTUGUES BRASILEIRO
+# ==========================================================
+
+def translate_pt(text):
+    if not text:
+        return text
+
+    try:
+        url = "https://translate.googleapis.com/translate_a/single"
+
+        response = requests.get(
+            url,
+            params={
+                "client": "gtx",
+                "sl": "auto",
+                "tl": "pt-BR",
+                "dt": "t",
+                "q": text[:4500]
+            },
+            headers=HEADERS,
+            timeout=20
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        translated = "".join(
+            part[0]
+            for part in data[0]
+            if part and part[0]
+        )
+
+        return translated.strip() if translated else text
+
+    except Exception as e:
+        print("Falha na traducao:", e)
+        return text
+
+
+# ==========================================================
+# HISTORICO E DUPLICIDADE
 # ==========================================================
 
 def load_state():
@@ -85,13 +123,16 @@ def already_sent_valuation(symbol):
 
     try:
         previous = datetime.fromisoformat(last)
-        return datetime.now(timezone.utc) - previous < timedelta(days=7)
+        return (
+            datetime.now(timezone.utc) - previous
+            < timedelta(days=7)
+        )
     except Exception:
         return False
 
 
 # ==========================================================
-# NOTICIAS - GOOGLE NEWS RSS
+# NOTICIAS
 # ==========================================================
 
 def clean_text(value):
@@ -100,29 +141,36 @@ def clean_text(value):
     return value.strip()
 
 
-def fetch_news(query, language="en-US", country="US", edition="US:en"):
+def fetch_news(query, language="en-US",
+               country="US", edition="US:en"):
+
     params = {
         "q": query + " when:1d",
         "hl": language,
         "gl": country,
-        "ceid": country + ":" + edition.split(":")[-1]
+        "ceid": edition
     }
 
     url = "https://news.google.com/rss/search?" + urlencode(params)
 
     try:
-        response = requests.get(url, headers=HEADERS, timeout=25)
+        response = requests.get(
+            url,
+            headers=HEADERS,
+            timeout=25
+        )
         response.raise_for_status()
 
         root = ET.fromstring(response.content)
         items = []
-
         now = datetime.now(timezone.utc)
 
         for item in root.findall(".//item"):
             title = clean_text(item.findtext("title"))
             link = item.findtext("link")
-            description = clean_text(item.findtext("description"))
+            description = clean_text(
+                item.findtext("description")
+            )
             pub_date = item.findtext("pubDate")
 
             if not title or not link or not pub_date:
@@ -130,9 +178,14 @@ def fetch_news(query, language="en-US", country="US", edition="US:en"):
 
             try:
                 published = parsedate_to_datetime(pub_date)
+
                 if published.tzinfo is None:
-                    published = published.replace(tzinfo=timezone.utc)
+                    published = published.replace(
+                        tzinfo=timezone.utc
+                    )
+
                 published = published.astimezone(timezone.utc)
+
             except Exception:
                 continue
 
@@ -142,9 +195,11 @@ def fetch_news(query, language="en-US", country="US", edition="US:en"):
                 continue
 
             source_element = item.find("source")
+
             source = (
                 source_element.text
-                if source_element is not None and source_element.text
+                if source_element is not None
+                and source_element.text
                 else urlparse(link).netloc
             )
 
@@ -170,7 +225,9 @@ def fetch_news(query, language="en-US", country="US", edition="US:en"):
 def get_new_news(query, language="en-US",
                  country="US", edition="US:en"):
 
-    articles = fetch_news(query, language, country, edition)
+    articles = fetch_news(
+        query, language, country, edition
+    )
 
     for article in articles:
         if article["link"] not in STATE["sent_links"]:
@@ -181,22 +238,28 @@ def get_new_news(query, language="en-US",
 
 
 def news_block(section, article):
+
     if not article:
         return (
-            f"{section} | Ultimas 24h\n"
+            f"{section} | Ultimas 24 horas\n"
             "Nenhuma noticia nova e relevante identificada.\n"
             "Monitoramento continua ativo."
         )
 
-    title = article["title"][:155]
-    description = article["description"][:190]
+    # Traducao automatica para portugues brasileiro.
+    title = translate_pt(article["title"])
+    description = translate_pt(article["description"])
+
+    title = title[:175]
+    description = description[:210]
+
     source = article["source"][:65]
 
     if not description:
         description = "Noticia recente identificada."
 
     published = article["published"].astimezone(TZ)
-    date_text = published.strftime("%d/%m %H:%M")
+    date_text = published.strftime("%d/%m/%Y %H:%M")
 
     return (
         f"{section} | {date_text}\n"
@@ -211,6 +274,7 @@ def news_block(section, article):
 # ==========================================================
 
 def monitor_wise():
+
     query = (
         '("Wise" OR "Wise plc" OR "Wise Platform") '
         '(Brasil OR Brazil OR Pix OR remessas OR '
@@ -232,8 +296,11 @@ def monitor_wise():
 # ==========================================================
 
 def get_bitcoin_price():
+
     try:
-        url = "https://api.coingecko.com/api/v3/simple/price"
+        url = (
+            "https://api.coingecko.com/api/v3/simple/price"
+        )
 
         params = {
             "ids": "bitcoin",
@@ -242,7 +309,10 @@ def get_bitcoin_price():
         }
 
         response = requests.get(
-            url, params=params, headers=HEADERS, timeout=20
+            url,
+            params=params,
+            headers=HEADERS,
+            timeout=20
         )
         response.raise_for_status()
 
@@ -262,7 +332,11 @@ def get_bitcoin_price():
         if len(history) >= 2:
             previous = float(history["Close"].iloc[-2])
             current = float(history["Close"].iloc[-1])
-            variation = ((current / previous) - 1) * 100
+
+            variation = (
+                (current / previous) - 1
+            ) * 100
+
             return current, variation
 
     except Exception as e:
@@ -272,6 +346,7 @@ def get_bitcoin_price():
 
 
 def monitor_bitcoin():
+
     query = (
         'Bitcoin OR BTC '
         '(ETF OR regulation OR institutional OR adoption '
@@ -297,7 +372,9 @@ def monitor_bitcoin():
             "Nova consulta na proxima execucao."
         )
 
-    direction = "alta" if variation >= 0 else "queda"
+    direction = (
+        "alta" if variation >= 0 else "queda"
+    )
 
     return (
         "BITCOIN | USD/BTC\n"
@@ -313,6 +390,7 @@ def monitor_bitcoin():
 # ==========================================================
 
 def find_row_values(frame, keyword):
+
     if frame is None or frame.empty:
         return None
 
@@ -330,6 +408,7 @@ def find_row_values(frame, keyword):
 
 
 def get_fcf_ttm(ticker):
+
     frame = ticker.quarterly_cashflow
 
     if frame is None or frame.empty:
@@ -337,7 +416,8 @@ def get_fcf_ttm(ticker):
 
     try:
         frame = frame.reindex(
-            sorted(frame.columns, reverse=True), axis=1
+            sorted(frame.columns, reverse=True),
+            axis=1
         )
     except Exception:
         pass
@@ -347,12 +427,16 @@ def get_fcf_ttm(ticker):
     if direct and len(direct) >= 4:
         return sum(direct[:4])
 
-    operating = find_row_values(frame, "operating cash flow")
+    operating = find_row_values(
+        frame, "operating cash flow"
+    )
 
     if not operating or len(operating) < 4:
         return None
 
-    capex = find_row_values(frame, "capital expenditure")
+    capex = find_row_values(
+        frame, "capital expenditure"
+    )
 
     if not capex or len(capex) < 4:
         return None
@@ -360,7 +444,6 @@ def get_fcf_ttm(ticker):
     total_ocf = sum(operating[:4])
     total_capex = sum(capex[:4])
 
-    # No Yahoo Finance, capex pode aparecer negativo.
     if total_capex < 0:
         return total_ocf + total_capex
 
@@ -368,6 +451,7 @@ def get_fcf_ttm(ticker):
 
 
 def calculate_dcf(fcf, shares, cash, debt):
+
     if fcf <= 0 or shares <= 0:
         return None
 
@@ -377,13 +461,18 @@ def calculate_dcf(fcf, shares, cash, debt):
     present_value = 0
 
     for year in range(1, 6):
-        future_fcf = fcf * ((1 + GROWTH_RATE) ** year)
-
-        present_value += (
-            future_fcf / ((1 + DISCOUNT_RATE) ** year)
+        future_fcf = fcf * (
+            (1 + GROWTH_RATE) ** year
         )
 
-    year_five_fcf = fcf * ((1 + GROWTH_RATE) ** 5)
+        present_value += (
+            future_fcf /
+            ((1 + DISCOUNT_RATE) ** year)
+        )
+
+    year_five_fcf = fcf * (
+        (1 + GROWTH_RATE) ** 5
+    )
 
     terminal_value = (
         year_five_fcf * (1 + TERMINAL_GROWTH)
@@ -391,15 +480,19 @@ def calculate_dcf(fcf, shares, cash, debt):
     )
 
     present_terminal = (
-        terminal_value / ((1 + DISCOUNT_RATE) ** 5)
+        terminal_value /
+        ((1 + DISCOUNT_RATE) ** 5)
     )
 
-    equity_value = present_value + present_terminal + cash - debt
+    equity_value = (
+        present_value + present_terminal + cash - debt
+    )
 
     return equity_value / shares
 
 
 def evaluate_stock(symbol):
+
     try:
         stock = yf.Ticker(symbol)
         info = stock.info
@@ -408,9 +501,13 @@ def evaluate_stock(symbol):
 
         if not price:
             history = stock.history(period="5d")
+
             if history.empty:
                 return None
-            price = float(history["Close"].dropna().iloc[-1])
+
+            price = float(
+                history["Close"].dropna().iloc[-1]
+            )
 
         shares = info.get("sharesOutstanding")
         market_cap = info.get("marketCap")
@@ -456,9 +553,11 @@ def evaluate_stock(symbol):
 
 
 def monitor_bluechips():
+
     candidates = []
 
     for symbol in WATCHLIST:
+
         result = evaluate_stock(symbol)
 
         if not result:
@@ -471,7 +570,11 @@ def monitor_bluechips():
             candidates.append(result)
 
     if candidates:
-        best = max(candidates, key=lambda x: x["margin"])
+
+        best = max(
+            candidates,
+            key=lambda x: x["margin"]
+        )
 
         symbol = best["symbol"]
 
@@ -487,16 +590,19 @@ def monitor_bluechips():
         return (
             "BLUE CHIPS | DCF simplificado\n"
             f"{name} ({symbol})\n"
-            f"Preco: US$ {price:.2f} | Valor estimado: US$ {fair:.2f}\n"
+            f"Preco: US$ {price:.2f} | "
+            f"Valor estimado: US$ {fair:.2f}\n"
             f"Desconto estimado: {margin:.1f}%\n"
-            "Premissas: crescimento 3%, desconto 10%, perpetuidade 2,5%.\n\n"
+            "Premissas: crescimento 3%, desconto 10%, "
+            "perpetuidade 2,5%.\n\n"
             f"https://finance.yahoo.com/quote/{symbol}/"
         )
 
     query = (
         '("blue chip stocks" OR "dividend stocks" '
-        'OR "S&P 500" OR "Coca-Cola" OR "Procter & Gamble" '
-        'OR "Walmart" OR "Johnson & Johnson")'
+        'OR "S&P 500" OR "Coca-Cola" OR '
+        '"Procter & Gamble" OR "Walmart" OR '
+        '"Johnson & Johnson")'
     )
 
     article = get_new_news(
@@ -513,7 +619,7 @@ def monitor_bluechips():
         "BLUE CHIPS | Mercado\n"
         "Nenhuma oportunidade com margem de seguranca "
         "de 20% identificada na carteira monitorada.\n"
-        "Nenhuma noticia nova relevante nas ultimas 24h.\n"
+        "Nenhuma noticia nova relevante nas ultimas 24 horas.\n"
         "Valuations sujeitos a revisao dos dados financeiros."
     )
 
@@ -523,7 +629,10 @@ def monitor_bluechips():
 # ==========================================================
 
 def send_telegram(chat_id, message):
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
+    url = (
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+    )
 
     response = requests.post(
         url,
@@ -548,6 +657,7 @@ def send_telegram(chat_id, message):
 # ==========================================================
 
 def main():
+
     print("Iniciando Meu Dinheiro - Bot de Edmilson")
 
     wise = monitor_wise()
@@ -563,9 +673,11 @@ def main():
     print(report)
 
     for chat_id in CHAT_IDS:
+
         try:
             send_telegram(chat_id, report)
             print(f"Relatorio enviado para {chat_id}")
+
         except Exception as e:
             print(f"Erro ao enviar para {chat_id}: {e}")
             raise
