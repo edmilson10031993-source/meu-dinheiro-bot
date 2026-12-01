@@ -1,0 +1,579 @@
+
+import os
+import re
+import json
+import requests
+import yfinance as yf
+import xml.etree.ElementTree as ET
+
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlencode, urlparse
+from zoneinfo import ZoneInfo
+
+# ==========================================================
+# CONFIGURACAO
+# ==========================================================
+
+TOKEN = os.environ["MONEY_TELEGRAM_TOKEN"]
+CHAT_IDS = [
+    x.strip()
+    for x in os.environ["MONEY_TELEGRAM_CHAT_IDS"].split(",")
+    if x.strip()
+]
+
+TZ = ZoneInfo("America/Recife")
+STATE_FILE = Path("state.json")
+NEWS_HOURS = 24
+
+# Blue chips americanas, sem empresas de tecnologia.
+WATCHLIST = [
+    "KO", "PEP", "PG", "JNJ", "WMT",
+    "MCD", "HD", "LOW", "CAT", "XOM",
+    "CVX", "UPS"
+]
+
+# Premissas do DCF simplificado.
+DISCOUNT_RATE = 0.10
+GROWTH_RATE = 0.03
+TERMINAL_GROWTH = 0.025
+MIN_MARGIN_OF_SAFETY = 0.20
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 MeuDinheiroBot/1.0"
+}
+
+
+# ==========================================================
+# HISTORICO E CONTROLE DE DUPLICIDADE
+# ==========================================================
+
+def load_state():
+    if STATE_FILE.exists():
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+
+    return {
+        "sent_links": [],
+        "last_valuation_sent": {}
+    }
+
+
+STATE = load_state()
+
+
+def save_state():
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(STATE, f, ensure_ascii=False, indent=2)
+
+
+def register_link(link):
+    if link:
+        STATE["sent_links"].append(link)
+        STATE["sent_links"] = STATE["sent_links"][-300:]
+
+
+def already_sent_valuation(symbol):
+    last = STATE["last_valuation_sent"].get(symbol)
+
+    if not last:
+        return False
+
+    try:
+        previous = datetime.fromisoformat(last)
+        return datetime.now(timezone.utc) - previous < timedelta(days=7)
+    except Exception:
+        return False
+
+
+# ==========================================================
+# NOTICIAS - GOOGLE NEWS RSS
+# ==========================================================
+
+def clean_text(value):
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
+def fetch_news(query, language="en-US", country="US", edition="US:en"):
+    params = {
+        "q": query + " when:1d",
+        "hl": language,
+        "gl": country,
+        "ceid": country + ":" + edition.split(":")[-1]
+    }
+
+    url = "https://news.google.com/rss/search?" + urlencode(params)
+
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=25)
+        response.raise_for_status()
+
+        root = ET.fromstring(response.content)
+        items = []
+
+        now = datetime.now(timezone.utc)
+
+        for item in root.findall(".//item"):
+            title = clean_text(item.findtext("title"))
+            link = item.findtext("link")
+            description = clean_text(item.findtext("description"))
+            pub_date = item.findtext("pubDate")
+
+            if not title or not link or not pub_date:
+                continue
+
+            try:
+                published = parsedate_to_datetime(pub_date)
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=timezone.utc)
+                published = published.astimezone(timezone.utc)
+            except Exception:
+                continue
+
+            age = now - published
+
+            if age < timedelta(0) or age > timedelta(hours=NEWS_HOURS):
+                continue
+
+            source_element = item.find("source")
+            source = (
+                source_element.text
+                if source_element is not None and source_element.text
+                else urlparse(link).netloc
+            )
+
+            items.append({
+                "title": title,
+                "link": link,
+                "description": description,
+                "published": published,
+                "source": source
+            })
+
+        return sorted(
+            items,
+            key=lambda x: x["published"],
+            reverse=True
+        )
+
+    except Exception as e:
+        print("Erro na pesquisa de noticias:", e)
+        return []
+
+
+def get_new_news(query, language="en-US",
+                 country="US", edition="US:en"):
+
+    articles = fetch_news(query, language, country, edition)
+
+    for article in articles:
+        if article["link"] not in STATE["sent_links"]:
+            register_link(article["link"])
+            return article
+
+    return None
+
+
+def news_block(section, article):
+    if not article:
+        return (
+            f"{section} | Ultimas 24h\n"
+            "Nenhuma noticia nova e relevante identificada.\n"
+            "Monitoramento continua ativo."
+        )
+
+    title = article["title"][:155]
+    description = article["description"][:190]
+    source = article["source"][:65]
+
+    if not description:
+        description = "Noticia recente identificada."
+
+    published = article["published"].astimezone(TZ)
+    date_text = published.strftime("%d/%m %H:%M")
+
+    return (
+        f"{section} | {date_text}\n"
+        f"{title}\n"
+        f"{description} | Fonte: {source}\n\n"
+        f"{article['link']}"
+    )
+
+
+# ==========================================================
+# 1. WISE
+# ==========================================================
+
+def monitor_wise():
+    query = (
+        '("Wise" OR "Wise plc" OR "Wise Platform") '
+        '(Brasil OR Brazil OR Pix OR remessas OR '
+        'Banco Central OR regulation OR financial)'
+    )
+
+    article = get_new_news(
+        query,
+        language="pt-BR",
+        country="BR",
+        edition="BR:pt-419"
+    )
+
+    return news_block("WISE", article)
+
+
+# ==========================================================
+# 2. BITCOIN
+# ==========================================================
+
+def get_bitcoin_price():
+    try:
+        url = "https://api.coingecko.com/api/v3/simple/price"
+
+        params = {
+            "ids": "bitcoin",
+            "vs_currencies": "usd",
+            "include_24hr_change": "true"
+        }
+
+        response = requests.get(
+            url, params=params, headers=HEADERS, timeout=20
+        )
+        response.raise_for_status()
+
+        data = response.json()["bitcoin"]
+
+        return (
+            float(data["usd"]),
+            float(data["usd_24h_change"])
+        )
+
+    except Exception as e:
+        print("CoinGecko indisponivel:", e)
+
+    try:
+        history = yf.Ticker("BTC-USD").history(period="2d")
+
+        if len(history) >= 2:
+            previous = float(history["Close"].iloc[-2])
+            current = float(history["Close"].iloc[-1])
+            variation = ((current / previous) - 1) * 100
+            return current, variation
+
+    except Exception as e:
+        print("Yahoo Bitcoin indisponivel:", e)
+
+    return None, None
+
+
+def monitor_bitcoin():
+    query = (
+        'Bitcoin OR BTC '
+        '(ETF OR regulation OR institutional OR adoption '
+        'OR SEC OR cryptocurrency)'
+    )
+
+    article = get_new_news(
+        query,
+        language="en-US",
+        country="US",
+        edition="US:en"
+    )
+
+    if article:
+        return news_block("BITCOIN", article)
+
+    price, variation = get_bitcoin_price()
+
+    if price is None:
+        return (
+            "BITCOIN | Mercado\n"
+            "Noticias e cotacao temporariamente indisponiveis.\n"
+            "Nova consulta na proxima execucao."
+        )
+
+    direction = "alta" if variation >= 0 else "queda"
+
+    return (
+        "BITCOIN | USD/BTC\n"
+        f"Preco: US$ {price:,.2f}\n"
+        f"Variacao em 24h: {variation:+.2f}% ({direction})\n"
+        "Fonte: CoinGecko\n\n"
+        "https://www.coingecko.com/en/coins/bitcoin"
+    )
+
+
+# ==========================================================
+# 3. BLUE CHIPS - VALUATION DCF
+# ==========================================================
+
+def find_row_values(frame, keyword):
+    if frame is None or frame.empty:
+        return None
+
+    for index in frame.index:
+        name = str(index).lower()
+
+        if keyword.lower() in name:
+            try:
+                values = frame.loc[index].dropna().iloc[:4]
+                return [float(v) for v in values]
+            except Exception:
+                return None
+
+    return None
+
+
+def get_fcf_ttm(ticker):
+    frame = ticker.quarterly_cashflow
+
+    if frame is None or frame.empty:
+        return None
+
+    try:
+        frame = frame.reindex(
+            sorted(frame.columns, reverse=True), axis=1
+        )
+    except Exception:
+        pass
+
+    direct = find_row_values(frame, "free cash flow")
+
+    if direct and len(direct) >= 4:
+        return sum(direct[:4])
+
+    operating = find_row_values(frame, "operating cash flow")
+
+    if not operating or len(operating) < 4:
+        return None
+
+    capex = find_row_values(frame, "capital expenditure")
+
+    if not capex or len(capex) < 4:
+        return None
+
+    total_ocf = sum(operating[:4])
+    total_capex = sum(capex[:4])
+
+    # No Yahoo Finance, capex pode aparecer negativo.
+    if total_capex < 0:
+        return total_ocf + total_capex
+
+    return total_ocf - total_capex
+
+
+def calculate_dcf(fcf, shares, cash, debt):
+    if fcf <= 0 or shares <= 0:
+        return None
+
+    if DISCOUNT_RATE <= TERMINAL_GROWTH:
+        return None
+
+    present_value = 0
+
+    for year in range(1, 6):
+        future_fcf = fcf * ((1 + GROWTH_RATE) ** year)
+
+        present_value += (
+            future_fcf / ((1 + DISCOUNT_RATE) ** year)
+        )
+
+    year_five_fcf = fcf * ((1 + GROWTH_RATE) ** 5)
+
+    terminal_value = (
+        year_five_fcf * (1 + TERMINAL_GROWTH)
+        / (DISCOUNT_RATE - TERMINAL_GROWTH)
+    )
+
+    present_terminal = (
+        terminal_value / ((1 + DISCOUNT_RATE) ** 5)
+    )
+
+    equity_value = present_value + present_terminal + cash - debt
+
+    return equity_value / shares
+
+
+def evaluate_stock(symbol):
+    try:
+        stock = yf.Ticker(symbol)
+        info = stock.info
+
+        price = info.get("currentPrice")
+
+        if not price:
+            history = stock.history(period="5d")
+            if history.empty:
+                return None
+            price = float(history["Close"].dropna().iloc[-1])
+
+        shares = info.get("sharesOutstanding")
+        market_cap = info.get("marketCap")
+
+        if not shares and market_cap and price:
+            shares = market_cap / price
+
+        if not shares:
+            return None
+
+        cash = float(info.get("totalCash") or 0)
+        debt = float(info.get("totalDebt") or 0)
+
+        fcf = get_fcf_ttm(stock)
+
+        if fcf is None or fcf <= 0:
+            return None
+
+        fair_value = calculate_dcf(
+            fcf,
+            float(shares),
+            cash,
+            debt
+        )
+
+        if fair_value is None or fair_value <= 0:
+            return None
+
+        price = float(price)
+        margin = (fair_value - price) / fair_value
+
+        return {
+            "symbol": symbol,
+            "name": info.get("longName", symbol),
+            "price": price,
+            "fair_value": fair_value,
+            "margin": margin
+        }
+
+    except Exception as e:
+        print(f"Erro ao avaliar {symbol}: {e}")
+        return None
+
+
+def monitor_bluechips():
+    candidates = []
+
+    for symbol in WATCHLIST:
+        result = evaluate_stock(symbol)
+
+        if not result:
+            continue
+
+        if (
+            result["margin"] >= MIN_MARGIN_OF_SAFETY
+            and not already_sent_valuation(symbol)
+        ):
+            candidates.append(result)
+
+    if candidates:
+        best = max(candidates, key=lambda x: x["margin"])
+
+        symbol = best["symbol"]
+
+        STATE["last_valuation_sent"][symbol] = (
+            datetime.now(timezone.utc).isoformat()
+        )
+
+        name = best["name"][:45]
+        price = best["price"]
+        fair = best["fair_value"]
+        margin = best["margin"] * 100
+
+        return (
+            "BLUE CHIPS | DCF simplificado\n"
+            f"{name} ({symbol})\n"
+            f"Preco: US$ {price:.2f} | Valor estimado: US$ {fair:.2f}\n"
+            f"Desconto estimado: {margin:.1f}%\n"
+            "Premissas: crescimento 3%, desconto 10%, perpetuidade 2,5%.\n\n"
+            f"https://finance.yahoo.com/quote/{symbol}/"
+        )
+
+    query = (
+        '("blue chip stocks" OR "dividend stocks" '
+        'OR "S&P 500" OR "Coca-Cola" OR "Procter & Gamble" '
+        'OR "Walmart" OR "Johnson & Johnson")'
+    )
+
+    article = get_new_news(
+        query,
+        language="en-US",
+        country="US",
+        edition="US:en"
+    )
+
+    if article:
+        return news_block("BLUE CHIPS", article)
+
+    return (
+        "BLUE CHIPS | Mercado\n"
+        "Nenhuma oportunidade com margem de seguranca "
+        "de 20% identificada na carteira monitorada.\n"
+        "Nenhuma noticia nova relevante nas ultimas 24h.\n"
+        "Valuations sujeitos a revisao dos dados financeiros."
+    )
+
+
+# ==========================================================
+# ENVIO TELEGRAM
+# ==========================================================
+
+def send_telegram(chat_id, message):
+    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
+    response = requests.post(
+        url,
+        json={
+            "chat_id": chat_id,
+            "text": message,
+            "disable_web_page_preview": True
+        },
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(str(result))
+
+
+# ==========================================================
+# EXECUCAO PRINCIPAL
+# ==========================================================
+
+def main():
+    print("Iniciando Meu Dinheiro - Bot de Edmilson")
+
+    wise = monitor_wise()
+    bitcoin = monitor_bitcoin()
+    bluechips = monitor_bluechips()
+
+    report = (
+        wise + "\n\n"
+        + bitcoin + "\n\n"
+        + bluechips
+    )
+
+    print(report)
+
+    for chat_id in CHAT_IDS:
+        try:
+            send_telegram(chat_id, report)
+            print(f"Relatorio enviado para {chat_id}")
+        except Exception as e:
+            print(f"Erro ao enviar para {chat_id}: {e}")
+            raise
+
+    save_state()
+
+    print("Execucao concluida.")
+
+
+if __name__ == "__main__":
+    main()
