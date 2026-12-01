@@ -3,7 +3,7 @@ name: Meu Dinheiro - Monitoramento
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "46 * * * *"
   workflow_dispatch:
 
 permissions:
