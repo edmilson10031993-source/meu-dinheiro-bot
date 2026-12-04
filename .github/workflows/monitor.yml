@@ -3,7 +3,7 @@ name: Meu Dinheiro - Monitoramento
 
 on:
   schedule:
-    - cron: "55 * * * *"
+    - cron: "0 6,18 * * *"
       timezone: "America/Recife"
   workflow_dispatch:
 
